@@ -54,6 +54,35 @@ fn rendered_insert_history(events: &[AppEvent]) -> String {
         .join("\n")
 }
 
+fn assert_no_goal_objective_event(events: &[AppEvent]) {
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, AppEvent::SetThreadGoalObjective { .. })),
+        "goal should not emit a SetThreadGoalObjective event: {events:?}"
+    );
+}
+
+fn next_submitted_text(op_rx: &mut tokio::sync::mpsc::UnboundedReceiver<Op>) -> String {
+    match next_submit_op(op_rx) {
+        Op::UserTurn { items, .. } => match items.as_slice() {
+            [UserInput::Text { text, .. }] => text.clone(),
+            other => panic!("expected single text input, got {other:?}"),
+        },
+        other => panic!("expected user turn, got {other:?}"),
+    }
+}
+
+fn assert_goal_normalization_prompt(prompt: &str, source: &str) {
+    assert!(prompt.contains("too long to store directly as the persisted goal objective"));
+    assert!(prompt.contains("not to start implementing it"));
+    assert!(prompt.contains("call `create_goal`"));
+    assert!(prompt.contains("The persisted goal limit is 4,000 characters."));
+    assert!(prompt.contains("<goal_source>"));
+    assert!(prompt.contains(source));
+    assert!(prompt.contains("</goal_source>"));
+}
+
 #[tokio::test]
 async fn goal_slash_command_accepts_objective_at_limit() {
     let (mut chat, mut rx, mut op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
@@ -104,7 +133,40 @@ async fn goal_slash_command_accepts_multiline_objective_after_blank_first_line()
 }
 
 #[tokio::test]
-async fn goal_slash_command_rejects_oversized_objective() {
+async fn goal_slash_command_accepts_large_pasted_objective() {
+    let (mut chat, mut rx, mut op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+    chat.set_feature_enabled(Feature::Goals, /*enabled*/ true);
+    let thread_id = ThreadId::new();
+    chat.thread_id = Some(thread_id);
+    chat.bottom_pane
+        .set_composer_text("/goal ".to_string(), Vec::new(), Vec::new());
+    let objective = "x".repeat(1_500);
+
+    chat.handle_paste(objective.clone());
+
+    assert!(
+        chat.bottom_pane.composer_text().contains("[Pasted Content"),
+        "expected large paste placeholder in composer"
+    );
+    submit_current_composer(&mut chat);
+
+    let event = rx.try_recv().expect("expected goal objective event");
+    let AppEvent::SetThreadGoalObjective {
+        thread_id: actual_thread_id,
+        objective: actual_objective,
+        ..
+    } = event
+    else {
+        panic!("expected SetThreadGoalObjective, got {event:?}");
+    };
+    assert_eq!(actual_thread_id, thread_id);
+    assert_eq!(actual_objective, objective);
+    assert!(chat.bottom_pane.composer_pending_pastes().is_empty());
+    assert_no_submit_op(&mut op_rx);
+}
+
+#[tokio::test]
+async fn goal_slash_command_normalizes_oversized_objective() {
     let (mut chat, mut rx, mut op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
     chat.set_feature_enabled(Feature::Goals, /*enabled*/ true);
     chat.thread_id = Some(ThreadId::new());
@@ -113,26 +175,21 @@ async fn goal_slash_command_rejects_oversized_objective() {
     submit_composer_text(&mut chat, &format!("/goal {objective}"));
 
     let events = drain_app_events(&mut rx);
-    assert!(
-        !events
-            .iter()
-            .any(|event| matches!(event, AppEvent::SetThreadGoalObjective { .. })),
-        "oversized goal should not emit a SetThreadGoalObjective event: {events:?}"
-    );
-    let rendered = rendered_insert_history(&events);
-    assert_chatwidget_snapshot!("goal_slash_command_oversized_objective_error", rendered);
+    assert_no_goal_objective_event(&events);
+    let prompt = next_submitted_text(&mut op_rx);
+    assert_goal_normalization_prompt(&prompt, &objective);
     assert_no_submit_op(&mut op_rx);
 }
 
 #[tokio::test]
-async fn goal_slash_command_rejects_large_paste_using_expanded_length() {
+async fn goal_slash_command_normalizes_large_paste_using_expanded_length() {
     let (mut chat, mut rx, mut op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
     chat.set_feature_enabled(Feature::Goals, /*enabled*/ true);
     chat.thread_id = Some(ThreadId::new());
     chat.bottom_pane
         .set_composer_text("/goal ".to_string(), Vec::new(), Vec::new());
     let objective = "x".repeat(MAX_THREAD_GOAL_OBJECTIVE_CHARS + 1);
-    chat.handle_paste(objective);
+    chat.handle_paste(objective.clone());
 
     assert!(
         chat.bottom_pane.composer_text().contains("[Pasted Content"),
@@ -141,19 +198,10 @@ async fn goal_slash_command_rejects_large_paste_using_expanded_length() {
     submit_current_composer(&mut chat);
 
     let events = drain_app_events(&mut rx);
-    assert!(
-        !events
-            .iter()
-            .any(|event| matches!(event, AppEvent::SetThreadGoalObjective { .. })),
-        "oversized pasted goal should not emit a SetThreadGoalObjective event: {events:?}"
-    );
-    let rendered = rendered_insert_history(&events);
-    assert!(rendered.contains("Goal objective is too long"));
-    assert!(rendered.contains("Put longer instructions in a file"));
-    assert!(
-        !rendered.contains("Message exceeds the maximum length"),
-        "expected goal-specific length error, got {rendered:?}"
-    );
+    assert_no_goal_objective_event(&events);
+    let prompt = next_submitted_text(&mut op_rx);
+    assert_goal_normalization_prompt(&prompt, &objective);
+    assert!(chat.bottom_pane.composer_pending_pastes().is_empty());
     assert_no_submit_op(&mut op_rx);
 }
 
@@ -176,17 +224,22 @@ async fn goal_slash_command_giant_paste_uses_goal_specific_error() {
         "giant pasted goal should not emit a SetThreadGoalObjective event: {events:?}"
     );
     let rendered = rendered_insert_history(&events);
-    assert!(rendered.contains("Goal objective is too long"));
+    assert!(rendered.contains("Goal input is too long to normalize"));
     assert!(rendered.contains("Put longer instructions in a file"));
     assert!(
         !rendered.contains("Message exceeds the maximum length"),
         "expected goal-specific length error, got {rendered:?}"
     );
+    assert!(
+        chat.bottom_pane.composer_text().contains("[Pasted Content"),
+        "rejected pasted goal should leave the paste placeholder in the composer"
+    );
+    assert_eq!(chat.bottom_pane.composer_pending_pastes().len(), 1);
     assert_no_submit_op(&mut op_rx);
 }
 
 #[tokio::test]
-async fn queued_goal_slash_command_rejects_oversized_objective_and_drains_next_input() {
+async fn queued_goal_slash_command_normalizes_oversized_objective_and_stops_queue() {
     let (mut chat, mut rx, mut op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
     chat.set_feature_enabled(Feature::Goals, /*enabled*/ true);
     chat.thread_id = Some(ThreadId::new());
@@ -200,25 +253,9 @@ async fn queued_goal_slash_command_rejects_oversized_objective_and_drains_next_i
     complete_turn_with_message(&mut chat, "turn-1", Some("done"));
 
     let events = drain_app_events(&mut rx);
-    assert!(
-        !events
-            .iter()
-            .any(|event| matches!(event, AppEvent::SetThreadGoalObjective { .. })),
-        "oversized queued goal should not emit a SetThreadGoalObjective event: {events:?}"
-    );
-    let rendered = rendered_insert_history(&events);
-    assert!(rendered.contains("Goal objective is too long"));
-    assert!(rendered.contains("Put longer instructions in a file"));
-    match next_submit_op(&mut op_rx) {
-        Op::UserTurn { items, .. } => assert_eq!(
-            items,
-            vec![UserInput::Text {
-                text: "continue".to_string(),
-                text_elements: Vec::new(),
-            }]
-        ),
-        other => panic!("expected queued follow-up after oversized goal, got {other:?}"),
-    }
-    assert!(chat.queued_user_messages.is_empty());
+    assert_no_goal_objective_event(&events);
+    let prompt = next_submitted_text(&mut op_rx);
+    assert_goal_normalization_prompt(&prompt, &objective);
+    assert_eq!(chat.queued_user_messages.len(), 1);
     assert_no_submit_op(&mut op_rx);
 }

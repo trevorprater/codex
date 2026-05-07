@@ -5,11 +5,13 @@
 //! dispatch step and records the staged entry once the command has been handled, so
 //! slash-command recall follows the same submitted-input rule as ordinary text.
 
-use super::goal_validation::GoalObjectiveValidationSource;
+use super::goal_validation::GoalObjectivePreflight;
+use super::goal_validation::goal_normalization_prompt;
 use super::*;
 use crate::app_event::ThreadGoalSetMode;
 use crate::bottom_pane::prompt_args::parse_slash_name;
 use crate::bottom_pane::slash_commands;
+use codex_protocol::num_format::format_with_separators;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SlashCommandDispatchSource {
@@ -32,6 +34,9 @@ const SIDE_REVIEW_UNAVAILABLE_MESSAGE: &str =
 const SIDE_SLASH_COMMAND_UNAVAILABLE_HINT: &str = "Press Esc to return to the main thread first.";
 const GOAL_USAGE: &str = "Usage: /goal <objective>";
 const GOAL_USAGE_HINT: &str = "Example: /goal improve benchmark coverage";
+const GOAL_NORMALIZATION_MESSAGE: &str = "Creating a concise goal from long /goal input.";
+const GOAL_NORMALIZATION_HINT: &str = "The pasted source will be sent once so Codex can call create_goal with a normalized objective.";
+const GOAL_NORMALIZATION_HISTORY_SOURCE_PREVIEW_CHARS: usize = 1_000;
 const RAW_USAGE: &str = "Usage: /raw [on|off]";
 
 impl ChatWidget {
@@ -495,10 +500,25 @@ impl ChatWidget {
             return;
         }
 
-        if cmd == SlashCommand::Goal
-            && !self.goal_objective_with_pending_pastes_is_allowed(&args, &text_elements)
-        {
-            return;
+        if cmd == SlashCommand::Goal && self.config.features.enabled(Feature::Goals) {
+            match self.goal_objective_preflight_for_live_args(&args, &text_elements) {
+                GoalObjectivePreflight::Direct => {}
+                GoalObjectivePreflight::Normalize { actual_chars } => {
+                    let history_text = goal_normalization_history_text(&args, actual_chars);
+                    let Some((prepared_args, _prepared_elements)) =
+                        self.prepare_live_inline_args(args, text_elements)
+                    else {
+                        return;
+                    };
+                    self.submit_goal_normalization_request(
+                        prepared_args,
+                        history_text,
+                        SlashCommandDispatchSource::Live,
+                    );
+                    return;
+                }
+                GoalObjectivePreflight::Rejected => return,
+            }
         }
 
         let Some((prepared_args, prepared_elements)) =
@@ -555,6 +575,46 @@ impl ChatWidget {
             text_elements,
             mention_bindings,
         }
+    }
+
+    fn submit_goal_normalization_request(
+        &mut self,
+        source: String,
+        history_text: String,
+        source_kind: SlashCommandDispatchSource,
+    ) {
+        if source_kind == SlashCommandDispatchSource::Live {
+            self.bottom_pane.drain_pending_submission_state();
+        }
+        let user_message = UserMessage {
+            text: goal_normalization_prompt(&source),
+            local_images: Vec::new(),
+            remote_image_urls: Vec::new(),
+            text_elements: Vec::new(),
+            mention_bindings: Vec::new(),
+        };
+        let history_record = UserMessageHistoryRecord::Override(UserMessageHistoryOverride {
+            text: history_text,
+            text_elements: Vec::new(),
+        });
+        self.add_info_message(
+            GOAL_NORMALIZATION_MESSAGE.to_string(),
+            Some(GOAL_NORMALIZATION_HINT.to_string()),
+        );
+        if self.is_user_turn_pending_or_running() {
+            self.queued_user_messages.push_back(QueuedUserMessage::new(
+                user_message,
+                QueuedInputAction::Plain,
+            ));
+            self.queued_user_message_history_records
+                .push_back(history_record);
+            self.refresh_pending_input_preview();
+            return;
+        }
+        self.reasoning_buffer.clear();
+        self.full_reasoning_buffer.clear();
+        self.set_status_header(String::from("Working"));
+        self.submit_user_message_with_history_record(user_message, history_record);
     }
 
     fn dispatch_prepared_command_with_args(
@@ -709,12 +769,17 @@ impl ChatWidget {
                     }
                     return;
                 }
-                let validation_source = match source {
-                    SlashCommandDispatchSource::Live => GoalObjectiveValidationSource::Live,
-                    SlashCommandDispatchSource::Queued => GoalObjectiveValidationSource::Queued,
-                };
-                if !self.goal_objective_is_allowed(objective, validation_source) {
-                    return;
+                match self.goal_objective_preflight(objective) {
+                    GoalObjectivePreflight::Direct => {}
+                    GoalObjectivePreflight::Normalize { actual_chars } => {
+                        self.submit_goal_normalization_request(
+                            objective.to_string(),
+                            goal_normalization_history_text(objective, actual_chars),
+                            source,
+                        );
+                        return;
+                    }
+                    GoalObjectivePreflight::Rejected => return,
                 }
                 let Some(thread_id) = self.thread_id else {
                     if source == SlashCommandDispatchSource::Live {
@@ -848,10 +913,19 @@ impl ChatWidget {
             rest_offset + leading_trimmed,
             &text_elements,
         );
-        if cmd == SlashCommand::Goal
-            && !self.goal_objective_is_allowed(trimmed_rest, GoalObjectiveValidationSource::Queued)
-        {
-            return QueueDrain::Continue;
+        if cmd == SlashCommand::Goal {
+            match self.goal_objective_preflight(trimmed_rest) {
+                GoalObjectivePreflight::Direct => {}
+                GoalObjectivePreflight::Normalize { actual_chars } => {
+                    self.submit_goal_normalization_request(
+                        trimmed_rest.to_string(),
+                        goal_normalization_history_text(trimmed_rest, actual_chars),
+                        SlashCommandDispatchSource::Queued,
+                    );
+                    return QueueDrain::Stop;
+                }
+                GoalObjectivePreflight::Rejected => return QueueDrain::Continue,
+            }
         }
         self.dispatch_prepared_command_with_args(
             cmd,
@@ -996,4 +1070,13 @@ impl ChatWidget {
         self.bottom_pane.drain_pending_submission_state();
         false
     }
+}
+
+fn goal_normalization_history_text(source_preview: &str, actual_chars: usize) -> String {
+    if source_preview.chars().count() <= GOAL_NORMALIZATION_HISTORY_SOURCE_PREVIEW_CHARS {
+        let source_preview = source_preview.trim();
+        return format!("/goal {source_preview}");
+    }
+    let actual_chars = format_with_separators(actual_chars as i64);
+    format!("/goal [Goal source {actual_chars} chars]")
 }
