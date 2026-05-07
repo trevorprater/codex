@@ -305,14 +305,14 @@ impl ThreadGoalRequestProcessor {
         Ok(())
     }
 
-    async fn state_db_for_materialized_thread(
+    pub(super) async fn state_db_for_materialized_thread(
         &self,
         thread_id: ThreadId,
     ) -> Result<StateDbHandle, JSONRPCErrorError> {
         if let Ok(thread) = self.thread_manager.get_thread(thread_id).await {
             if thread.rollout_path().is_none() {
                 return Err(invalid_request(format!(
-                    "ephemeral thread does not support goals: {thread_id}"
+                    "ephemeral thread does not support persistent app-server state: {thread_id}"
                 )));
             }
             if let Some(state_db) = thread.state_db() {
